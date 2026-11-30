@@ -31,7 +31,62 @@ forløb: list = []
 proces_navn = "Indgangen - hjælpemiddelansøgninger"
 
 
-def parse_ansoegning(pdf_text: str, attachments: list) -> dict:
+def parse_radio_valg(
+    pdf: fitz.Document, spørgsmål: str, valgmuligheder: list[str]
+) -> str | None:
+    """Find hvilken radioknap der er valgt under et spørgsmål.
+
+    Radioknapperne i PDF'en er tegnede cirkler (ikke formularfelter). Den valgte
+    cirkel har en markant tykkere streg end de andre. Returnerer None hvis valget
+    ikke kan afgøres."""
+    for page in pdf:
+        lines = [
+            (line["bbox"], "".join(span["text"] for span in line["spans"]).strip())
+            for block in page.get_text("dict")["blocks"]
+            for line in block.get("lines", [])
+        ]
+        spørgsmål_bbox = next((b for b, t in lines if spørgsmål in t), None)
+        if spørgsmål_bbox is None:
+            continue
+
+        cirkler = [
+            d
+            for d in page.get_drawings()
+            if d["rect"].width < 20 and d["rect"].height < 20
+        ]
+
+        # Find option-linjer under spørgsmålet (første forekomst af hver)
+        stroke_per_valg = {}
+        for bbox, tekst in sorted(lines, key=lambda l: l[0][1]):
+            if bbox[1] <= spørgsmål_bbox[1] or tekst not in valgmuligheder:
+                continue
+            if tekst in stroke_per_valg:
+                continue
+            mid_y = (bbox[1] + bbox[3]) / 2
+            kandidater = [
+                c
+                for c in cirkler
+                if c["rect"].x1 <= bbox[0] + 1
+                and c["rect"].y0 <= mid_y <= c["rect"].y1
+            ]
+            if not kandidater:
+                continue
+            nærmeste = max(kandidater, key=lambda c: c["rect"].x1)
+            stroke_per_valg[tekst] = nærmeste.get("width") or 0
+
+        if len(stroke_per_valg) != len(valgmuligheder):
+            return None
+
+        sorteret = sorted(stroke_per_valg.items(), key=lambda kv: kv[1], reverse=True)
+        (valgt, største), (_, næststørste) = sorteret[0], sorteret[1]
+        if næststørste > 0 and største < 2 * næststørste:
+            return None
+        return valgt
+
+    return None
+
+
+def parse_ansoegning(pdf_text: str, attachments: list, fået_træning: str = None) -> dict:
     cpr_match = re.search(r"CPR-nummer\n(.+)", pdf_text)
     cpr = cpr_match.group(1).strip() if cpr_match else None
 
@@ -44,6 +99,13 @@ def parse_ansoegning(pdf_text: str, attachments: list) -> dict:
         re.DOTALL,
     )
     funktionsnedsaettelse_block = block_match.group(1).strip() if block_match else None
+    if funktionsnedsaettelse_block and fået_træning:
+        # Vis kun det valgte svar i stedet for både "Ja" og "Nej"
+        funktionsnedsaettelse_block = re.sub(
+            r"(Har du i forbindelse med funktionsnedsættelsen fået træning\?\n)Ja\nNej\n",
+            lambda m: f"{m.group(1)}{fået_træning}\n",
+            funktionsnedsaettelse_block,
+        )
 
     hjaelpemidler_match = re.search(
         r"Hvilke hjælpemidler.*?afhjælpe dig i hverdagen\?\n(.*?)\n\s*\nVedhæft",
@@ -67,6 +129,7 @@ def parse_ansoegning(pdf_text: str, attachments: list) -> dict:
         "hjaelpemidler": hjaelpemidler,
         "på_vegne_af": på_vegne_af,
         "antal_filer": antal_filer,
+        "fået_træning": fået_træning,
     }
 
 
@@ -314,8 +377,13 @@ async def process_workqueue(workqueue: Workqueue):
                 _, pdf_path, _ = pdf_attachment
                 with fitz.open(pdf_path) as pdf:
                     pdf_text = "\n".join(page.get_text() for page in pdf)
+                    fået_træning = parse_radio_valg(
+                        pdf,
+                        "Har du i forbindelse med funktionsnedsættelsen fået træning?",
+                        ["Ja", "Nej"],
+                    )
 
-                ansoegning = parse_ansoegning(pdf_text, attachments)
+                ansoegning = parse_ansoegning(pdf_text, attachments, fået_træning)
                 matched_paragraffer = match_regler(ansoegning["hjaelpemidler"], regler)
 
                 # Filter forløb to only rows whose paragraf was matched

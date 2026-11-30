@@ -7,3 +7,6 @@ test*
 # Python-cachefiler
 __pycache__/
 *.py[cod]
+
+output/
+certifikater/
